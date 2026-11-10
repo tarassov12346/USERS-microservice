@@ -14,6 +14,10 @@ public interface UserRepository extends JpaRepository<User, Long> {
     //Spring Data JPA умеет автоматически генерировать JPQL-запросы на основе имени метода, если оно составлено по правилам.
     User findByUsername(String username);
 
+    // Ультра-быстрый точечный SQL-запрос для получения только username по ID (минуя загрузку всей сущности)
+    @Query("SELECT u.username FROM User u WHERE u.id = :id")
+    Optional<String> findUsernameById(@Param("id") Long id);
+
     //Ручной JPQL - LEFT JOIN FETCH: Достанет всех пользователей (даже «пустых»)(благодаря LEFT), а для тех, у кого есть роли, сразу подгрузит их в память.
     // Новый метод: загружает всех пользователей и их роли ЗА ОДИН SQL-ЗАПРОС
     @Query("SELECT DISTINCT u FROM User u LEFT JOIN FETCH u.roles")

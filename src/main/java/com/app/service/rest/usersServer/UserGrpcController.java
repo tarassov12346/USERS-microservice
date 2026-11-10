@@ -18,6 +18,9 @@ public class UserGrpcController extends UserServiceGrpc.UserServiceImplBase {
 
     private final UsersService usersService;
 
+    // Для связи между приложениями флаг exists выступает в роли аналога Optional в Java.
+    // Он гарантирует, что вызывающее приложение получит понятный, безопасный контракт
+    // и не упадет из-за непредвиденного исключения, если какого-то пользователя не окажется в базе данных.
     @Override
     public void findByUsername(SearchRequest request, StreamObserver<UserResponse> responseObserver) {
         log.info("📡 gRPC: Поиск пользователя {}", request.getValue());
@@ -38,6 +41,10 @@ public class UserGrpcController extends UserServiceGrpc.UserServiceImplBase {
     public void findById(IdRequest request, StreamObserver<UserResponse> responseObserver) {
         log.info("📡 gRPC: Поиск пользователя по ID: {}", request.getId());
 
+        // Тут же, внутри сервиса UsersServiceImpl (пока сессия открыта), вызывается маппер mapToMsg(user)
+        // Метод findUserByIdProtobuf возвращает UserMsg (Protobuf), транзакция завершается,
+        // и сессия Hibernate со всеми своими мапами закрывается и уничтожается.
+        // Наружу в контроллер улетает чистый, независимый UserMsg
         // Работаем со скомпилированным Protobuf из RAM, минуя мапы сессий Hibernate!
         UserMsg userMsg = usersService.findUserByIdProtobuf(request.getId());
         UserResponse.Builder builder = UserResponse.newBuilder();
@@ -51,6 +58,11 @@ public class UserGrpcController extends UserServiceGrpc.UserServiceImplBase {
         responseObserver.onCompleted();
     }
 
+    /**
+     * Запрос полного списка пользователей для админ-панели.
+     * UsersService возвращает список, уже вычитанный через JOIN FETCH за 1 SQL-запрос,
+     * что полностью исключает ошибку LazyInitializationException и проблему N+1.
+     */
     @Override
     public void getAllUsers(UserEmpty request, StreamObserver<UserListResponse> responseObserver) {
         log.info("📡 gRPC: Запрос всех пользователей");
@@ -61,6 +73,11 @@ public class UserGrpcController extends UserServiceGrpc.UserServiceImplBase {
         responseObserver.onCompleted();
     }
 
+    /**
+     * Создание пользователя.
+     * Перекладывает пришедшие по сети Protobuf-данные в JPA-сущность User.
+     * Ловит любые исключения БД и возвращает статус success=false без падения gRPC-канала.
+     */
     @Override
     public void saveUser(UserMsg request, StreamObserver<ActionResponse> responseObserver) {
         log.info("📡 gRPC: Сохранение через сервис для {}", request.getUsername());
@@ -114,16 +131,5 @@ public class UserGrpcController extends UserServiceGrpc.UserServiceImplBase {
             responseObserver.onNext(ActionResponse.newBuilder().setSuccess(false).build());
         }
         responseObserver.onCompleted();
-    }
-
-    private UserMsg mapToMsg(User u) {
-        return UserMsg.newBuilder()
-                .setId(u.getId())
-                .setUsername(u.getUsername())
-                .setPassword(u.getPassword())
-                .addAllRoles(u.getRoles().stream()
-                        .map(r -> RoleMsg.newBuilder().setId(r.getId()).setName(r.getName()).build())
-                        .toList())
-                .build();
     }
 }

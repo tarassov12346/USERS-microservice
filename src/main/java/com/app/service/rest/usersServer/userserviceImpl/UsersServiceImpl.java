@@ -13,6 +13,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.Collections;
 import java.util.List;
@@ -106,21 +108,127 @@ public class UsersServiceImpl implements UsersService {
         userDetailsCache.put(userName + "_proto", msg);
         return msg;
     }
+    // В методах saveUser и deleteUser внесены правки:
+    /**
+     * Реализация сервиса управления пользователями с оптимизированным Cache-Aside слоем.
+     *
+     * ==========================================================================================
+     * ЖУРНАЛ АРХИТЕКТУРНЫХ ИЗМЕНЕНИЙ И ОПТИМИЗАЦИЙ:
+     * ==========================================================================================
+     *
+     * 1. ДОБАВЛЕН ТРАНЗАКЦИОННЫЙ БАРЬЕР (TransactionSynchronizationManager)
+     *    • Что было: В методах saveUser и deleteUser кэш Caffeine очищался в самом начале методов,
+     *      до реального изменения данных в PostgreSQL. Это приводило к тому, что параллельные
+     *      запросы на чтение успевали прочитать из базы еще не измененные (старые) данные
+     *      и заново записывали их в кэш.
+     *    • Что внесли: Мы завернули все вызовы .invalidate() в блок afterCommit(). Теперь кэш
+     *      сбрасывается строго после того, как PostgreSQL зафиксировал транзакцию. Риск получить
+     *      «протухшие» данные в RAM полностью ликвидирован.
+     *
+     * 2. ЗАМЕНИЛИ КОВРОВУЮ ОЧИСТКУ НА ТОЧЕЧНУЮ ХИРУРГИЧЕСКУЮ (findUsernameById)
+     *    • Что было: В методе удаления использовался вызов userDetailsCache.invalidateAll().
+     *      Он полностью стирал из оперативной памяти данные обо всех пользователях системы.
+     *      При высокой нагрузке это вызывало эффект лавины (Cache Stampede) — тысячи запросов
+     *      одновременно летели в базу данных.
+     *    • Что внесли:
+     *       1) В UserRepository написан новый ультра-быстрый метод findUsernameById(userId),
+     *          который забирает из базы только текстовое имя (String).
+     *       2) В метод deleteUser добавлен вызов этого метода в самом начале.
+     *       3) Это позволило заменить тотальный сброс на точечный — из кэша удаляются строго
+     *          ключи удаляемого пользователя: invalidate(userId + "_id_proto") и invalidate(username).
+     *          Кэш остальных пользователей не страдает.
+     *
+     * 3. ИСПРАВИЛИ УТЕЧКУ СТАРЫХ ДАННЫХ ПО ID (_id_proto)
+     *    • Что было: При сохранении или обновлении пользователя в методе saveUser кэш затирался
+     *      только по ключу имени: invalidate(user.getUsername()). Однако метод поиска findById
+     *      кэшировал данные по ключу ID: userId + "_id_proto". Из-за этого после обновления
+     *      пользователя метод findById продолжал отдавать старые данные из RAM.
+     *    • Что внесли: В метод saveUser в блок очистки добавлена конкретная строчка
+     *      userDetailsCache.invalidate(savedUser.getId() + "_id_proto");.
+     *      Теперь кэш по ID обновляется синхронно с базой.
+     *
+     * 4. ДОБАВИЛИ УСЛОВИЕ УСПЕШНОСТИ (if (deletedRows > 0))
+     *    • Что было: Кэш инвалидировался всегда, даже если метод удаления вызывался повторно
+     *      («двойной клик») для уже удаленного пользователя.
+     *    • Что внесли: Мы связали очистку кэша с результатом выполнения нативного SQL-запроса.
+     *      Кэш сбрасывается только тогда, когда база данных подтвердила: deletedRows > 0
+     *      (строка реально была удалена). При повторном клике ресурсы на инвалидацию кэша вообще не тратятся.
+     *
+     * ==========================================================================================
+     */
+
+    @Override
+    @Transactional
+    public boolean saveUser(User user) {
+        // 1. Проверка на дубликат по имени
+        User userFromDB = userRepository.findByUsername(user.getUsername());
+        if (userFromDB != null) {
+            return false;
+        }
+
+        // 2. Привязка роли по умолчанию
+        roleRepository.findById(2L).ifPresent(role ->
+                user.setRoles(Collections.singleton(role))
+        );
+
+        // 3. Неблокирующее шифрование
+        user.setPassword(bCryptPasswordEncoder.encode(user.getPassword()));
+
+        // 4. Сохраняем в БД (ID генерируется или обновляется здесь)
+        User savedUser = userRepository.save(user);
+
+        // 5. Атомарная инвалидация кэша СТРОГО после успешного коммита транзакции в БД
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                usersListCache.invalidateAll();
+                // Удаляем кэш по имени
+                userDetailsCache.invalidate(savedUser.getUsername());
+                userDetailsCache.invalidate(savedUser.getUsername() + "_proto");
+                // ИСПРАВЛЕНО: Теперь удаляем и кэш по ID, который используется в findById!
+                userDetailsCache.invalidate(savedUser.getId() + "_id_proto");
+            }
+        });
+
+        return true;
+    }
 
 
     @Override
     @Transactional
     public boolean deleteUser(Long userId) {
-        // 1. Атомарно чистим Lock-Free кэш Caffeine
-        usersListCache.invalidateAll();
-        userDetailsCache.invalidateAll();
+        // 1. Сначала узнаем username пользователя из БД или кэша, пока он не удален,
+        // чтобы точечно очистить кэш по имени (избегаем тяжелого invalidateAll())
+        String username = userRepository.findUsernameById(userId).orElse(null);
 
-        // 2. Сразу бьем нативным SQL. Метод executeUpdate вернет количество удаленных строк
+        // 2. Сразу бьем нативным SQL (быстро и атомарно)
         userRepository.deleteRolesByUserId(userId);
         int deletedRows = userRepository.deleteUserByIdNative(userId);
 
+        // Если строк удалено 0 (пользователя уже не было), коммитить очистку кэша бессмысленно
+        if (deletedRows > 0) {
+            // 3. Инвалидация кэша СТРОГО после успешного коммита транзакции в БД
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    // Сбрасываем общий список пользователей
+                    usersListCache.invalidateAll();
+
+                    // Точечно удаляем кэш по ID (из findById)
+                    userDetailsCache.invalidate(userId + "_id_proto");
+
+                    // Точечно удаляем кэш по имени (из findByUsername)
+                    if (username != null) {
+                        userDetailsCache.invalidate(username);
+                        userDetailsCache.invalidate(username + "_proto");
+                    }
+                }
+            });
+        }
+
         return deletedRows > 0;
     }
+
 
     // ==================================================================================
     // ЗАЩИТА ОТ АЛЛОКАЦИОННОГО ПИННИНГА (LOCK-FREE ПОИСК ПО ДИНАМИЧЕСКИМ ID):
@@ -165,30 +273,6 @@ public class UsersServiceImpl implements UsersService {
         UserMsg msg = mapToMsg(user);
         userDetailsCache.put(userId + "_id_proto", msg);
         return msg;
-    }
-
-
-    @Override
-    @Transactional
-    public boolean saveUser(User user) {
-        User userFromDB = userRepository.findByUsername(user.getUsername());
-        if (userFromDB != null) {
-            return false;
-        }
-
-        // Точечная атомарная инвалидация кэша Caffeine без ConcurrentHashMap.clear()
-        usersListCache.invalidateAll();
-        userDetailsCache.invalidate(user.getUsername());
-        userDetailsCache.invalidate(user.getUsername() + "_proto");
-
-        roleRepository.findById(2L).ifPresent(role ->
-                user.setRoles(Collections.singleton(role))
-        );
-
-        // Сценарий 1 побежден: шифрование BCrypt использует неблокирующий SecureRandom
-        user.setPassword(bCryptPasswordEncoder.encode(user.getPassword()));
-        userRepository.save(user);
-        return true;
     }
 
     // =================================================================
