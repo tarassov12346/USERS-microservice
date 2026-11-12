@@ -327,12 +327,14 @@ public class UsersServiceImpl implements UsersService {
 
             // Безопасное неблокирующее шифрование пароля
             userAdmin.setPassword(bCryptPasswordEncoder.encode(userAdmin.getPassword()));
-            userRepository.save(userAdmin);
+            // Сохраняем и получаем объект с актуальным ID из PostgreSQL
+            User savedAdmin = userRepository.save(userAdmin);
 
-            // 🔥 Точечная Lock-Free инвалидация кэша, чтобы клиент сразу увидел изменения в RAM
+// Сбрасываем все варианты ключей для этого пользователя
             usersListCache.invalidateAll();
             userDetailsCache.invalidate("admin");
             userDetailsCache.invalidate("admin_proto");
+            userDetailsCache.invalidate(savedAdmin.getId() + "_id_proto"); // <-- Добавленная строчка
 
             log.info("✅ Администратор 'admin' успешно создан. Кэш Caffeine сброшен.");
         }
