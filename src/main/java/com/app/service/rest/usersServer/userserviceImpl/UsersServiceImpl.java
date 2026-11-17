@@ -330,7 +330,12 @@ public class UsersServiceImpl implements UsersService {
             // Сохраняем и получаем объект с актуальным ID из PostgreSQL
             User savedAdmin = userRepository.save(userAdmin);
 
-// Сбрасываем все варианты ключей для этого пользователя
+// Сбрасываем все варианты ключей для этого пользователя. Вот для чего:
+// Это главная причина. Если при старте приложения кто-то (например, прогрев HibernateWarmupConfig или
+// первый запрос от админки) вызвал getAllUsersProtobuf() на секунду раньше,
+// чем Тетрис прислал сигнал prepareRolesDB, то Caffeine закэшировал пустой список [].
+// Без вызова usersListCache.invalidateAll() админ-панель продолжала бы показывать пустой экран,
+// даже несмотря на то, что администратор уже появился в PostgreSQL.
             usersListCache.invalidateAll();
             userDetailsCache.invalidate("admin");
             userDetailsCache.invalidate("admin_proto");
