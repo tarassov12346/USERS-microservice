@@ -1,13 +1,13 @@
 package com.app.service.rest.usersServer.model;
 
-import lombok.AllArgsConstructor;
-import lombok.Data;
-import lombok.NoArgsConstructor;
+import lombok.*;
 import jakarta.persistence.*; // ИМПОРТ ИЗМЕНЕН
 import java.util.Set;
 
 @Entity
-@Data
+@Getter
+@Setter
+@ToString(exclude = {"roles", "password", "passwordConfirm"})
 @AllArgsConstructor
 @NoArgsConstructor
 @Table(name = "t_user")
