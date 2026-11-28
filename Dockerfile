@@ -51,9 +51,8 @@ EXPOSE 4444 6567
 
 # Точка входа: подключаем наш нативный, испеченный в Linux-контейнере AppCDS-архив
 ENTRYPOINT ["java", \
-            "-XX:+UseContainerSupport", \
-            "-XX:+UseZGC", \
             "-XX:SharedArchiveFile=application.jsa", \
             "-Djdk.tracePinnedThreads=short", \
             "-jar", "app.jar", \
             "--spring.config.name=users-server"]
+
